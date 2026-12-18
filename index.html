@@ -25,6 +25,11 @@
   clearer "Dashboard refreshed" vs "Report generated" timestamps; warning
   source label.
 
+  PRESENTATION FEEDBACK (18 Dec 2026): dataset coverage hint beside the Custom
+  Range picker; out-of-range notice now also covers ranges BEFORE the data
+  starts (and ranges partly outside), not only after 30 Jun 2026. Dates are
+  never blocked.
+
   HOW TO USE:
    - Paste the sb_publishable_... key in the CONFIG block below before
      deploying, OR paste it into the connection banner when opening locally.
@@ -116,6 +121,8 @@
           <label class="text-slate-500" for="customEnd">To</label>
           <input id="customEnd" type="date" value="2026-06-30" class="rounded-lg border border-slate-300 px-2 py-1.5" />
           <button id="applyRangeBtn" class="rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium px-3 py-1.5">Apply Range</button>
+          <!-- Dataset coverage hint: filled by renderCoverageHint() once Supabase data is loaded -->
+          <span id="coverageHint" class="text-xs text-slate-400" title="Dates outside this window have no source records"></span>
         </div>
         <div id="periodInfo" class="text-sm text-slate-600 md:ml-auto"></div>
       </div>
@@ -127,7 +134,7 @@
     <!-- Global status / error message -->
     <div id="statusBox" class="hidden rounded-xl border px-4 py-3 text-sm"></div>
 
-    <!-- Notice shown when the selected custom range is beyond the source dataset (ends 30 Jun 2026) -->
+    <!-- Notice shown when the selected custom range falls before or after the source dataset, or has no activity -->
     <div id="dataRangeNotice" class="hidden rounded-xl border border-sky-200 bg-sky-50 text-sky-800 px-4 py-3 text-sm"></div>
 
     <!-- ===================== EXECUTIVE SUMMARY ===================== -->
@@ -437,6 +444,7 @@ async function loadAll() {
     showStatus("");
     $("lastUpdated").textContent = "Dashboard refreshed: " + fmtWAT(new Date().toISOString());
     renderFlaggedRecords();
+    renderCoverageHint(); // show the dataset window beside the Custom Range picker
     render();
   } catch (err) {
     showStatus("Could not load data from Supabase. " + err.message +
@@ -677,6 +685,78 @@ function drawChart(id, config) {
 }
 const baseOpts = { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { boxWidth: 12, font: { size: 11 } } } } };
 
+/* ============================================================================
+ * DATASET COVERAGE + OUT-OF-RANGE NOTICE (added after the 18 Dec 2026 presentation)
+ * - The coverage window is read from the loaded Supabase records, not hardcoded.
+ * - Start = earliest dated record across the 3 sources.
+ * - End   = latest Sales record_date or Delivery completed_date, because those
+ *           mark the last reported activity. (People Ops has FUTURE start dates
+ *           up to Aug 2026 for hires who have not started yet, so using them
+ *           would wrongly stretch the window past the reporting anchor.)
+ * - Out-of-range dates are NOT blocked: the user can still pick them, but a
+ *   clear notice explains the range is outside the data.
+ * ========================================================================== */
+const REPORTING_ANCHOR_END = "2026-06-30"; // fallback end if no dated records are loaded
+
+function datasetCoverage() {
+  const starts = [], ends = [];
+  const add = (arr, v) => { const d = d10(v); if (d) arr.push(d); };
+  state.sales.forEach((r) => { add(starts, r.record_date); add(ends, r.record_date); });
+  state.delivery.forEach((r) => {
+    add(starts, r.kickoff_date);
+    add(ends, r.completed_date);
+  });
+  state.people.forEach((r) => {
+    add(starts, r.application_date);
+    // People Ops end dates are intentionally not used for the window end (future hires)
+  });
+  return {
+    start: starts.length ? starts.reduce((a, b) => (b < a ? b : a)) : null,
+    // Never earlier than the 30 Jun 2026 reporting anchor (latest record is 29 Jun 2026)
+    end: ends.length && ends.reduce((a, b) => (b > a ? b : a)) > REPORTING_ANCHOR_END
+      ? ends.reduce((a, b) => (b > a ? b : a)) : REPORTING_ANCHOR_END,
+  };
+}
+
+// "2026-06-29" -> "29 Jun 2026"
+function fmtDay(iso) {
+  if (!iso) return "—";
+  const [y, m, d] = iso.split("-").map(Number);
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return d + " " + months[m - 1] + " " + y;
+}
+
+function renderCoverageHint() {
+  const c = datasetCoverage();
+  $("coverageHint").textContent = c.start ? "Data covers " + fmtDay(c.start) + " – " + fmtDay(c.end) : "";
+}
+
+// Work out which notice (if any) a custom range needs
+function rangeNoticeText(v, s, d) {
+  const c = datasetCoverage();
+  const window = fmtDay(c.start) + " – " + fmtDay(c.end);
+  if (c.start && v.end < c.start) {
+    return "Note: this range ends before the available data begins (" + window + "). " +
+      "There are no records in this period, so empty metrics show — rather than 0.";
+  }
+  if (v.start > c.end) {
+    return "Note: this range starts after the available data ends (" + window + "; reporting is anchored to 30 Jun 2026). " +
+      "Empty metrics show — rather than 0, and carried-forward counts of currently open projects or active headcount may still appear.";
+  }
+  if (c.start && v.start < c.start) {
+    return "Note: this range starts before the available data begins (" + window + "). " +
+      "Only the part inside the data window is reflected in the KPIs.";
+  }
+  if (v.end > c.end) {
+    return "Note: this range extends past the available data (" + window + "; reporting is anchored to 30 Jun 2026). " +
+      "Only the part inside the data window is reflected in the KPIs.";
+  }
+  if ((s.total_leads || 0) === 0 && (d.completed_projects || 0) === 0) {
+    return "Note: no Sales leads and no completed projects fall in this range (available data: " + window + ").";
+  }
+  return "";
+}
+
 function render() {
   if (!state.loaded) return;
   renderPeriodTabs();
@@ -701,14 +781,13 @@ function render() {
   // Average delay is meaningless when nothing was completed: show "—" instead of "0 days"
   const avgDelay = d.completed_projects === 0 ? null : d.average_delay_days;
 
-  // Post-June notice: custom range starts after the dataset ends (30 Jun 2026),
-  // or has no Sales leads and no completed Delivery projects at all
+  // Out-of-range notice for custom ranges: before the data starts, after it ends,
+  // partly outside, or with no Sales leads and no completed Delivery projects
   const rangeNotice = $("dataRangeNotice");
-  const beyondData = v.start > "2026-06-30" || ((s.total_leads || 0) === 0 && (d.completed_projects || 0) === 0);
-  if (state.period === "custom" && beyondData) {
+  const noticeText = state.period === "custom" ? rangeNoticeText(v, s, d) : "";
+  if (noticeText) {
     rangeNotice.classList.remove("hidden");
-    rangeNotice.textContent = "Note: the source dataset ends on 30 Jun 2026 (reporting is anchored to that date). " +
-      "Ranges outside the data show zeros or carried-forward counts of currently open projects and active headcount.";
+    rangeNotice.textContent = noticeText;
   } else {
     rangeNotice.classList.add("hidden");
   }
