@@ -1,0 +1,920 @@
+<!DOCTYPE html>
+<!--
+  ============================================================================
+  Koya Talent — AI Operations Dashboard (Week 2: AI Operations Reporting System)
+  Author: Abdullah Oladipo
+  ----------------------------------------------------------------------------
+  WHAT THIS PAGE DOES (short summary for presentation):
+   1. Reads 4 Supabase tables directly from the browser using the READ-ONLY
+      publishable key (sb_publishable_...). Security relies on Supabase RLS:
+      the key can SELECT rows but can never insert, update or delete.
+   2. For the 3 standard periods (Last 30 Days, Last 90 Days, Year to Date) it
+      displays the pre-calculated KPIs + Claude's insights saved by n8n in
+      the report_runs table.
+   3. For a Custom Date Range it recalculates ALL 26 KPIs live in the browser
+      from the cleaned record tables, using the exact same formulas as the
+      n8n "Calculate KPIs" node (see calculateKPIs()).
+   4. Shows Claude's executive summary, operational risks, recommended
+      actions, and the data-quality warnings + flagged source records.
+
+  POLISH (18 Dec 2026): read-only publishable key embedded so reviewers land
+  straight on live data; currency symbols removed (source data is
+  currency-agnostic); 5 sections collapsible (open by default) with
+  Expand/Collapse all; "—" average delay when nothing completed; notice when
+  a range is beyond the dataset (ends 30 Jun 2026); attrition formula hint;
+  clearer "Dashboard refreshed" vs "Report generated" timestamps; warning
+  source label.
+
+  HOW TO USE:
+   - Paste the sb_publishable_... key in the CONFIG block below before
+     deploying, OR paste it into the connection banner when opening locally.
+   - Never paste the sb_secret_ key here: this file is public.
+
+  TECH: Single file, no build step. Tailwind CSS (CDN) for styling,
+        Chart.js (CDN) for charts, plain fetch() for Supabase PostgREST.
+  ============================================================================
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="data:," /><!-- empty favicon avoids a harmless favicon.ico 404 in the console -->
+  <title>Koya Talent — AI Operations Dashboard</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <style>
+    /* Small touches Tailwind utilities don't cover: smooth fonts + shimmer loading */
+    body { -webkit-font-smoothing: antialiased; }
+    @media print { .no-print { display: none !important; } }
+    /* Collapsible sections: rotate the chevron when a section is closed */
+    .collapsible[data-open="false"] .chev { transform: rotate(-90deg); }
+    .chev { transition: transform .15s ease; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen">
+
+  <!-- ======================= CONNECTION BANNER ======================= -->
+  <!-- Shown when no publishable key is configured; lets you paste one to test locally -->
+  <div id="connectBanner" class="hidden no-print bg-indigo-600 text-white">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 py-4">
+      <div class="flex flex-col md:flex-row md:items-center gap-3">
+        <div class="flex-1">
+          <p class="font-semibold">Connect to Supabase</p>
+          <p class="text-sm text-indigo-100">Paste your read-only <code class="bg-indigo-500/50 px-1 rounded">sb_publishable_...</code> key. It is stored only in this browser (localStorage). Never paste the <code class="bg-indigo-500/50 px-1 rounded">sb_secret_</code> key.</p>
+        </div>
+        <div class="flex gap-2 w-full md:w-auto">
+          <input id="keyInput" type="password" autocomplete="off" placeholder="sb_publishable_..."
+            class="flex-1 md:w-80 rounded-lg px-3 py-2 text-slate-800 text-sm border border-indigo-300 focus:outline-none focus:ring-2 focus:ring-white" />
+          <button id="connectBtn" class="rounded-lg bg-white text-indigo-700 font-semibold px-4 py-2 text-sm hover:bg-indigo-50">Connect</button>
+        </div>
+      </div>
+      <p id="keyError" class="hidden mt-2 text-sm bg-rose-500/90 rounded-lg px-3 py-2"></p>
+    </div>
+  </div>
+
+  <!-- Shown after connecting with a key saved in this browser -->
+  <div id="connectedBar" class="hidden no-print bg-emerald-50 border-b border-emerald-200 text-emerald-800 text-sm">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 py-2 flex items-center justify-between gap-3">
+      <span>Connected with a publishable key saved in this browser.</span>
+      <button id="disconnectBtn" class="font-semibold underline hover:text-emerald-900">Disconnect / Change Key</button>
+    </div>
+  </div>
+
+  <!-- ============================ TOP BAR ============================ -->
+  <header class="bg-white border-b border-slate-200 sticky top-0 z-20 shadow-sm">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col lg:flex-row lg:items-center gap-4 lg:justify-between">
+      <div class="flex items-center gap-3">
+        <div class="h-10 w-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-bold text-lg">K</div>
+        <div>
+          <h1 class="text-lg sm:text-xl font-bold text-slate-900 leading-tight">Koya Talent — AI Operations Dashboard</h1>
+          <p class="text-xs text-slate-500">Sales · Project Delivery · People Ops · powered by n8n + Claude + Supabase</p>
+        </div>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <span id="lastUpdated" class="inline-flex items-center gap-1.5 rounded-full bg-slate-100 text-slate-600 text-xs px-3 py-1.5">Dashboard refreshed: —</span>
+        <span class="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 text-indigo-700 text-xs px-3 py-1.5 font-medium">Anchored to 30 June 2026</span>
+        <button id="toggleAllBtn" class="no-print inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-sm font-medium px-3 py-1.5">Collapse all</button>
+        <button id="refreshBtn" class="no-print inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-sm font-medium px-3 py-1.5">
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          Refresh
+        </button>
+      </div>
+    </div>
+
+    <!-- Period switcher -->
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 pb-4">
+      <div class="flex flex-col md:flex-row md:items-center gap-3">
+        <div id="periodTabs" class="inline-flex flex-wrap rounded-xl bg-slate-100 p-1 text-sm font-medium self-start">
+          <button data-period="Last 30 Days" class="period-btn rounded-lg px-3 sm:px-4 py-1.5">Last 30 Days</button>
+          <button data-period="Last 90 Days" class="period-btn rounded-lg px-3 sm:px-4 py-1.5">Last 90 Days</button>
+          <button data-period="Year to Date" class="period-btn rounded-lg px-3 sm:px-4 py-1.5">Year to Date</button>
+          <button data-period="custom" class="period-btn rounded-lg px-3 sm:px-4 py-1.5">Custom Range</button>
+        </div>
+        <div id="customRange" class="hidden flex flex-wrap items-center gap-2 text-sm">
+          <label class="text-slate-500" for="customStart">From</label>
+          <input id="customStart" type="date" value="2026-01-01" class="rounded-lg border border-slate-300 px-2 py-1.5" />
+          <label class="text-slate-500" for="customEnd">To</label>
+          <input id="customEnd" type="date" value="2026-06-30" class="rounded-lg border border-slate-300 px-2 py-1.5" />
+          <button id="applyRangeBtn" class="rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium px-3 py-1.5">Apply Range</button>
+        </div>
+        <div id="periodInfo" class="text-sm text-slate-600 md:ml-auto"></div>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+
+    <!-- Global status / error message -->
+    <div id="statusBox" class="hidden rounded-xl border px-4 py-3 text-sm"></div>
+
+    <!-- Notice shown when the selected custom range is beyond the source dataset (ends 30 Jun 2026) -->
+    <div id="dataRangeNotice" class="hidden rounded-xl border border-sky-200 bg-sky-50 text-sky-800 px-4 py-3 text-sm"></div>
+
+    <!-- ===================== EXECUTIVE SUMMARY ===================== -->
+    <section id="summaryCard" class="rounded-2xl bg-gradient-to-br from-indigo-600 to-indigo-800 text-white p-6 shadow-md">
+      <div class="flex items-center justify-between gap-3 mb-3">
+        <h2 class="text-sm font-semibold uppercase tracking-wider text-indigo-200">Executive Summary</h2>
+        <span id="summaryBadge" class="text-xs rounded-full bg-white/15 px-2.5 py-1">Claude insight</span>
+      </div>
+      <p id="execSummary" class="text-base sm:text-lg leading-relaxed">—</p>
+    </section>
+
+    <!-- Headline KPI strip -->
+    <section id="headlineStrip" class="grid grid-cols-2 lg:grid-cols-4 gap-4"></section>
+
+    <!-- ===================== SALES ===================== -->
+    <section id="salesSection" class="collapsible rounded-2xl bg-white border border-slate-200 shadow-sm p-5 sm:p-6" data-open="true">
+      <!-- Click the header to collapse/expand; the one-line summary shows only when collapsed -->
+      <button type="button" class="section-toggle w-full flex items-center gap-2 text-left mb-4" aria-expanded="true" aria-controls="salesBody">
+        <svg class="chev h-5 w-5 text-slate-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+        <span class="h-2.5 w-2.5 rounded-full bg-emerald-500"></span>
+        <h2 class="text-lg font-bold text-slate-900">Sales</h2>
+        <span class="text-xs text-slate-400">9 KPIs</span>
+        <span id="salesSummary" class="hidden ml-auto text-xs sm:text-sm text-slate-500 truncate"></span>
+      </button>
+      <div id="salesBody" class="section-body grid grid-cols-1 lg:grid-cols-5 gap-5">
+        <div id="salesKpis" class="lg:col-span-3 grid grid-cols-2 sm:grid-cols-4 gap-3 content-start"></div>
+        <div class="lg:col-span-2 rounded-xl bg-slate-50 border border-slate-100 p-4">
+          <h3 class="text-sm font-semibold text-slate-700 mb-2">Revenue Won by Lead Source</h3>
+          <div class="h-56"><canvas id="salesChart"></canvas></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================== PROJECT DELIVERY ===================== -->
+    <section id="deliverySection" class="collapsible rounded-2xl bg-white border border-slate-200 shadow-sm p-5 sm:p-6" data-open="true">
+      <button type="button" class="section-toggle w-full flex items-center gap-2 text-left mb-4" aria-expanded="true" aria-controls="deliveryBody">
+        <svg class="chev h-5 w-5 text-slate-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+        <span class="h-2.5 w-2.5 rounded-full bg-amber-500"></span>
+        <h2 class="text-lg font-bold text-slate-900">Project Delivery</h2>
+        <span class="text-xs text-slate-400">8 KPIs</span>
+        <span id="deliverySummary" class="hidden ml-auto text-xs sm:text-sm text-slate-500 truncate"></span>
+      </button>
+      <div id="deliveryBody" class="section-body grid grid-cols-1 lg:grid-cols-5 gap-5">
+        <div id="deliveryKpis" class="lg:col-span-3 grid grid-cols-2 sm:grid-cols-4 gap-3 content-start"></div>
+        <div class="lg:col-span-2 rounded-xl bg-slate-50 border border-slate-100 p-4">
+          <h3 class="text-sm font-semibold text-slate-700 mb-2">Delivery Load by Team (Active vs Completed)</h3>
+          <div class="h-56"><canvas id="deliveryChart"></canvas></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================== PEOPLE OPS ===================== -->
+    <section id="peopleSection" class="collapsible rounded-2xl bg-white border border-slate-200 shadow-sm p-5 sm:p-6" data-open="true">
+      <button type="button" class="section-toggle w-full flex items-center gap-2 text-left mb-4" aria-expanded="true" aria-controls="peopleBody">
+        <svg class="chev h-5 w-5 text-slate-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+        <span class="h-2.5 w-2.5 rounded-full bg-indigo-500"></span>
+        <h2 class="text-lg font-bold text-slate-900">People Ops</h2>
+        <span class="text-xs text-slate-400">9 KPIs</span>
+        <span id="peopleSummary" class="hidden ml-auto text-xs sm:text-sm text-slate-500 truncate"></span>
+      </button>
+      <div id="peopleBody" class="section-body grid grid-cols-1 lg:grid-cols-5 gap-5">
+        <div id="peopleKpis" class="lg:col-span-3 grid grid-cols-2 sm:grid-cols-4 gap-3 content-start"></div>
+        <div class="lg:col-span-2 rounded-xl bg-slate-50 border border-slate-100 p-4">
+          <h3 class="text-sm font-semibold text-slate-700 mb-2">Active Headcount by Department</h3>
+          <div class="h-56"><canvas id="peopleChart"></canvas></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================== AI INSIGHTS GRID ===================== -->
+    <section id="aiSection" class="collapsible" data-open="true">
+      <button type="button" class="section-toggle w-full flex items-center gap-2 text-left mb-3" aria-expanded="true" aria-controls="aiBody">
+        <svg class="chev h-5 w-5 text-slate-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+        <h2 class="text-lg font-bold text-slate-900">AI Insights</h2>
+        <span class="text-xs text-slate-400 hidden sm:inline">Generated by Claude from the calculated metrics</span>
+        <span id="aiSummary" class="hidden ml-auto text-xs sm:text-sm text-slate-500 truncate"></span>
+      </button>
+      <div id="aiBody" class="section-body">
+      <div id="aiNotice" class="hidden mb-3 rounded-xl border border-amber-200 bg-amber-50 text-amber-800 px-4 py-3 text-sm"></div>
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <div class="rounded-2xl bg-white border border-slate-200 shadow-sm p-5 sm:p-6">
+          <h3 class="font-semibold text-slate-900 mb-3 flex items-center gap-2">
+            <svg class="h-5 w-5 text-rose-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+            Operational Risks &amp; Anomalies
+          </h3>
+          <ul id="risksList" class="space-y-3"></ul>
+        </div>
+        <div class="rounded-2xl bg-white border border-slate-200 shadow-sm p-5 sm:p-6">
+          <h3 class="font-semibold text-slate-900 mb-3 flex items-center gap-2">
+            <svg class="h-5 w-5 text-emerald-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+            Recommended Actions
+          </h3>
+          <ul id="actionsList" class="space-y-3"></ul>
+        </div>
+      </div>
+      </div>
+    </section>
+
+    <!-- ===================== DATA QUALITY PANEL ===================== -->
+    <section id="dqSection" class="collapsible rounded-2xl bg-white border border-slate-200 shadow-sm p-5 sm:p-6" data-open="true">
+      <button type="button" class="section-toggle w-full flex items-center gap-2 text-left mb-1" aria-expanded="true" aria-controls="dqBody">
+        <svg class="chev h-5 w-5 text-slate-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+        <svg class="h-5 w-5 text-amber-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+        <h2 class="text-lg font-bold text-slate-900">Data Quality Warnings</h2>
+        <span id="warningCount" class="text-xs rounded-full bg-amber-50 text-amber-700 px-2.5 py-1 font-medium">0 warnings</span>
+        <span id="dqSummary" class="hidden ml-auto text-xs sm:text-sm text-slate-500 truncate"></span>
+      </button>
+      <div id="dqBody" class="section-body">
+      <!-- Says whether the warnings come from Claude's stored report or from the live browser checks -->
+      <p id="warningSource" class="text-xs text-slate-500 mb-3 ml-7"></p>
+      <ul id="warningsList" class="space-y-2 text-sm"></ul>
+
+      <!-- Expandable table of every source record flagged by n8n (has_quality_issue = true) -->
+      <details class="mt-5 rounded-xl border border-slate-200">
+        <summary class="cursor-pointer select-none px-4 py-3 text-sm font-semibold text-slate-700 flex items-center justify-between">
+          <span>Flagged Source Records</span>
+          <span id="flaggedCount" class="text-xs font-medium text-slate-500"></span>
+        </summary>
+        <div class="overflow-x-auto border-t border-slate-200">
+          <table class="min-w-full text-sm">
+            <thead class="bg-slate-50 text-slate-500 text-xs uppercase tracking-wider">
+              <tr>
+                <th class="text-left px-4 py-2">Source</th>
+                <th class="text-left px-4 py-2">Record ID</th>
+                <th class="text-left px-4 py-2">Quality Notes</th>
+              </tr>
+            </thead>
+            <tbody id="flaggedBody" class="divide-y divide-slate-100"></tbody>
+          </table>
+        </div>
+      </details>
+      </div>
+    </section>
+
+    <footer class="text-center text-xs text-slate-400 pb-6">
+      Koya Talent · Week 2 AI Operations Reporting System · Read-only dashboard (publishable key + RLS)
+    </footer>
+  </main>
+
+<script>
+/* ============================================================================
+ * CONFIG — edit here
+ * ========================================================================== */
+const SUPABASE_URL = "https://ecwesronuxinmumgzkut.supabase.co";
+const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_OPcL62EG1FzjckhEjCW8mQ_wobjVqam"; // Read-only publishable key (safe to expose: RLS allows SELECT only). Never put an sb_secret_ key here.
+const STORAGE_KEY = "koya_dashboard_publishable_key"; // localStorage name for a key pasted in the banner
+
+/* ============================================================================
+ * STATE — everything the page currently holds in memory
+ * ========================================================================== */
+const state = {
+  key: "",                 // active publishable key
+  runs: [],                // rows from report_runs
+  sales: [],               // rows from sales_records
+  delivery: [],            // rows from delivery_projects
+  people: [],              // rows from people_ops_records
+  period: "Last 30 Days",  // current selection ("custom" for custom range)
+  custom: { start: "2026-01-01", end: "2026-06-30" },
+  charts: {},              // Chart.js instances (destroyed before redraw)
+  loaded: false,
+};
+
+/* ============================================================================
+ * SMALL HELPERS
+ * ========================================================================== */
+const $ = (id) => document.getElementById(id);
+
+// Escape text before putting it into HTML (protects against odd characters in data)
+function esc(v) {
+  return String(v ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+// Supabase JSONB columns may arrive as objects OR as JSON strings; handle both
+function asJson(v, fallback) {
+  if (v === null || v === undefined) return fallback;
+  if (typeof v === "string") {
+    try { return JSON.parse(v); } catch { return fallback; }
+  }
+  return v;
+}
+
+// Dates from Postgres may be "2026-06-30" or a timestamp; keep only YYYY-MM-DD
+const d10 = (v) => (v ? String(v).slice(0, 10) : null);
+
+// Postgres numeric columns can arrive as strings; convert safely
+const num = (v) => (v === null || v === undefined || v === "" ? null : Number(v));
+
+// Formatters for display
+// Money values are shown as plain comma-formatted numbers (e.g. 34,200) because
+// the source data and KPI guide do not specify a currency.
+const fmtMoney = (v) => v === null || v === undefined ? "—" :
+  new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(v);
+const fmtMoney2 = (v) => v === null || v === undefined ? "—" :
+  new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(v);
+const fmtPct = (v) => v === null || v === undefined ? "—" : v + "%";
+const fmtDays = (v) => v === null || v === undefined ? "—" : v + " days";
+const fmtInt = (v) => v === null || v === undefined ? "—" : String(v);
+
+// Format an ISO timestamp in West Africa Time (UTC+1)
+function fmtWAT(iso) {
+  if (!iso) return "—";
+  // Postgres can return "2026-12-18 10:20:27.682+00"; normalize to ISO ("T", "+00:00")
+  let s = String(iso).trim().replace(" ", "T");
+  s = s.replace(/([+-]\d{2})$/, "$1:00");
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleString("en-GB", {
+    timeZone: "Africa/Lagos", day: "2-digit", month: "short", year: "numeric",
+    hour: "2-digit", minute: "2-digit",
+  }) + " WAT";
+}
+
+function showStatus(msg, kind = "error") {
+  const box = $("statusBox");
+  if (!msg) { box.classList.add("hidden"); return; }
+  const styles = {
+    error: "border-rose-200 bg-rose-50 text-rose-800",
+    info: "border-indigo-200 bg-indigo-50 text-indigo-800",
+  };
+  box.className = "rounded-xl border px-4 py-3 text-sm " + (styles[kind] || styles.info);
+  box.textContent = msg;
+}
+
+/* ============================================================================
+ * KEY HANDLING — config key first, then a key saved in this browser
+ * ========================================================================== */
+function getActiveKey() {
+  if (SUPABASE_PUBLISHABLE_KEY.trim()) return SUPABASE_PUBLISHABLE_KEY.trim();
+  try { return (localStorage.getItem(STORAGE_KEY) || "").trim(); } catch { return ""; }
+}
+function keySavedInBrowser() {
+  if (SUPABASE_PUBLISHABLE_KEY.trim()) return false;
+  try { return Boolean(localStorage.getItem(STORAGE_KEY)); } catch { return false; }
+}
+
+function updateConnectionUI() {
+  const hasKey = Boolean(state.key);
+  $("connectBanner").classList.toggle("hidden", hasKey);
+  $("connectedBar").classList.toggle("hidden", !(hasKey && keySavedInBrowser()));
+}
+
+function showKeyError(msg) {
+  $("keyError").textContent = msg;
+  $("keyError").classList.toggle("hidden", !msg);
+}
+
+// Returns an error message if the pasted key must not be used, otherwise ""
+function validateKey(k) {
+  if (!k) return "Please paste your sb_publishable_... key.";
+  if (k.startsWith("sb_secret_") || k.includes("service_role")) {
+    return "That looks like a SECRET key (sb_secret_...). Never use it in a dashboard. Please paste the sb_publishable_... key instead.";
+  }
+  if (!k.startsWith("sb_publishable_")) return "Please paste a key that starts with sb_publishable_";
+  return "";
+}
+
+$("connectBtn").addEventListener("click", () => {
+  const k = $("keyInput").value.trim();
+  const err = validateKey(k);
+  if (err) { showKeyError(err); return; }
+  showKeyError("");
+  try { localStorage.setItem(STORAGE_KEY, k); } catch {}
+  $("keyInput").value = "";
+  state.key = k;
+  updateConnectionUI();
+  loadAll();
+});
+$("keyInput").addEventListener("keydown", (e) => { if (e.key === "Enter") $("connectBtn").click(); });
+
+$("disconnectBtn").addEventListener("click", () => {
+  try { localStorage.removeItem(STORAGE_KEY); } catch {}
+  state.key = "";
+  state.loaded = false;
+  updateConnectionUI();
+  showStatus("Disconnected. Paste a publishable key to load the dashboard again.", "info");
+});
+
+/* ============================================================================
+ * DATA LOADING — Supabase PostgREST over plain fetch()
+ * ========================================================================== */
+async function fetchTable(path) {
+  const res = await fetch(SUPABASE_URL + "/rest/v1/" + path, {
+    headers: { apikey: state.key }, // the publishable key goes in the apikey header
+  });
+  if (!res.ok) {
+    let detail = "";
+    try { const j = await res.json(); detail = j.message || j.hint || ""; } catch {}
+    throw new Error(path.split("?")[0] + ": HTTP " + res.status + (detail ? " – " + detail : ""));
+  }
+  return res.json();
+}
+
+async function loadAll() {
+  if (!state.key) { updateConnectionUI(); return; }
+  showStatus("Loading data from Supabase…", "info");
+  try {
+    // Load all 4 tables in parallel
+    const [runs, sales, delivery, people] = await Promise.all([
+      fetchTable("report_runs?select=*&order=start_date.desc"),
+      fetchTable("sales_records?select=*"),
+      fetchTable("delivery_projects?select=*"),
+      fetchTable("people_ops_records?select=*"),
+    ]);
+    state.runs = runs; state.sales = sales; state.delivery = delivery; state.people = people;
+    state.loaded = true;
+    showStatus("");
+    $("lastUpdated").textContent = "Dashboard refreshed: " + fmtWAT(new Date().toISOString());
+    renderFlaggedRecords();
+    render();
+  } catch (err) {
+    showStatus("Could not load data from Supabase. " + err.message +
+      " — check that the publishable key is correct and that the anon role has SELECT access.", "error");
+  }
+}
+
+/* ============================================================================
+ * KPI ENGINE — live calculation for Custom Date Range
+ * Exact port of the n8n "Calculate KPIs" node so numbers match n8n.
+ * ========================================================================== */
+function calculateKPIs(start_date, end_date) {
+  // Normalize rows once (dates to YYYY-MM-DD, numerics to numbers)
+  const sales_rows = state.sales.map((r) => ({ ...r,
+    record_date: d10(r.record_date), deal_amount: num(r.deal_amount), marketing_spend: num(r.marketing_spend) }));
+  const delivery_rows = state.delivery.map((r) => ({ ...r,
+    kickoff_date: d10(r.kickoff_date), due_date: d10(r.due_date), completed_date: d10(r.completed_date),
+    budgeted_cost: num(r.budgeted_cost), actual_cost: num(r.actual_cost) }));
+  const people_ops_rows = state.people.map((r) => ({ ...r,
+    application_date: d10(r.application_date), offer_accepted_date: d10(r.offer_accepted_date),
+    start_date: d10(r.start_date), exit_date: d10(r.exit_date) }));
+
+  const inPeriod = (d) => Boolean(d && d >= start_date && d <= end_date);
+  const daysBetween = (a, b) => (Date.parse(b + "T00:00:00Z") - Date.parse(a + "T00:00:00Z")) / 86400000;
+  const round1 = (n) => Math.round(n * 10) / 10;
+  const round2 = (n) => Math.round(n * 100) / 100;
+  const periodWarnings = [];
+
+  // ---------- 1. SALES (9 metrics) ----------
+  const salesNoDate = sales_rows.filter((r) => !r.record_date);
+  if (salesNoDate.length > 0) {
+    periodWarnings.push(salesNoDate.length + " Sales record(s) (" + salesNoDate.map((r) => r.lead_id).join(", ") + ") skipped from period filtering due to missing/invalid date");
+  }
+  const salesInPeriod = sales_rows.filter((r) => inPeriod(r.record_date));
+  if (salesInPeriod.length === 0) periodWarnings.push("Sales has no records in period " + start_date + " to " + end_date);
+
+  const closedWon = salesInPeriod.filter((r) => r.status === "Closed Won");
+  const closedLost = salesInPeriod.filter((r) => r.status === "Closed Lost");
+  const openDeals = salesInPeriod.filter((r) => r.status === "Qualified" || r.status === "Proposal Sent");
+
+  const wonMissingAmt = closedWon.filter((r) => r.deal_amount === null);
+  if (wonMissingAmt.length > 0) {
+    periodWarnings.push(wonMissingAmt.length + " Closed Won deal(s) in period missing deal_amount (" + wonMissingAmt.map((r) => r.lead_id).join(", ") + ")");
+  }
+  const revenue_won = round2(closedWon.reduce((s, r) => s + (r.deal_amount || 0), 0));
+  const pipeline_value = round2(openDeals.reduce((s, r) => s + (r.deal_amount || 0), 0));
+  const decidedCount = closedWon.length + closedLost.length;
+  const win_rate = decidedCount > 0 ? round1((closedWon.length / decidedCount) * 100) : null;
+
+  // marketing_spend is a monthly figure repeated on every row: count each YYYY-MM once
+  const spendByMonth = {};
+  for (const r of salesInPeriod) {
+    if (r.marketing_spend !== null) {
+      const ym = r.record_date.slice(0, 7);
+      if (!(ym in spendByMonth)) spendByMonth[ym] = r.marketing_spend;
+    }
+  }
+  const marketing_spend = round2(Object.values(spendByMonth).reduce((s, v) => s + v, 0));
+  const cost_per_lead = salesInPeriod.length > 0 ? round2(marketing_spend / salesInPeriod.length) : null;
+
+  const revenue_by_lead_source = {};
+  for (const r of closedWon) {
+    const src = r.lead_source || "Unknown";
+    revenue_by_lead_source[src] = round2((revenue_by_lead_source[src] || 0) + (r.deal_amount || 0));
+  }
+  const sales_metrics = {
+    total_leads: salesInPeriod.length, closed_won_deals: closedWon.length, closed_lost_deals: closedLost.length,
+    pipeline_value, revenue_won, win_rate_pct: win_rate, marketing_spend, cost_per_lead, revenue_by_lead_source,
+  };
+
+  // ---------- 2. PROJECT DELIVERY (8 metrics) ----------
+  const completedInPeriod = delivery_rows.filter((r) => r.status === "Completed" && inPeriod(r.completed_date));
+  const activeInPeriod = delivery_rows.filter((r) =>
+    (r.status === "In Progress" || r.status === "Blocked") && r.kickoff_date && r.kickoff_date <= end_date);
+  const blockedInPeriod = activeInPeriod.filter((r) => r.status === "Blocked");
+  if (completedInPeriod.length === 0 && activeInPeriod.length === 0) {
+    periodWarnings.push("Project Delivery has no active or completed records in period " + start_date + " to " + end_date);
+  }
+
+  const completedWithDue = completedInPeriod.filter((r) => r.due_date !== null);
+  const completedNoDue = completedInPeriod.filter((r) => r.due_date === null);
+  if (completedNoDue.length > 0) {
+    periodWarnings.push(completedNoDue.length + " completed project(s) skipped from on-time/delay math due to missing due_date (" + completedNoDue.map((r) => r.project_id).join(", ") + ")");
+  }
+  const onTimeProjects = completedWithDue.filter((r) => r.completed_date <= r.due_date);
+  const lateProjects = completedWithDue.filter((r) => r.completed_date > r.due_date);
+  const on_time_completion_rate_pct = completedWithDue.length > 0
+    ? round1((onTimeProjects.length / completedWithDue.length) * 100) : null;
+  const average_delay_days = lateProjects.length > 0
+    ? round1(lateProjects.reduce((s, r) => s + daysBetween(r.due_date, r.completed_date), 0) / lateProjects.length) : 0;
+
+  const completedWithCosts = completedInPeriod.filter((r) => r.actual_cost !== null && r.budgeted_cost !== null);
+  const completedNoCosts = completedInPeriod.filter((r) => r.actual_cost === null || r.budgeted_cost === null);
+  if (completedNoCosts.length > 0) {
+    periodWarnings.push(completedNoCosts.length + " completed project(s) skipped from budget variance due to missing cost (" + completedNoCosts.map((r) => r.project_id).join(", ") + ")");
+  }
+  const budget_variance = round2(completedWithCosts.reduce((s, r) => s + (r.actual_cost - r.budgeted_cost), 0));
+  const over_budget_projects = completedWithCosts.filter((r) => r.actual_cost > r.budgeted_cost).length;
+
+  const delivery_load_by_team = {};
+  const bump = (team, field) => {
+    const t = team || "Unknown";
+    if (!delivery_load_by_team[t]) delivery_load_by_team[t] = { active: 0, completed: 0, total: 0 };
+    delivery_load_by_team[t][field] += 1;
+    delivery_load_by_team[t].total += 1;
+  };
+  activeInPeriod.forEach((r) => bump(r.team, "active"));
+  completedInPeriod.forEach((r) => bump(r.team, "completed"));
+
+  const delivery_metrics = {
+    active_projects: activeInPeriod.length, completed_projects: completedInPeriod.length,
+    blocked_projects: blockedInPeriod.length, on_time_completion_rate_pct, average_delay_days,
+    budget_variance, over_budget_projects, delivery_load_by_team,
+  };
+
+  // ---------- 3. PEOPLE OPS (9 metrics) ----------
+  const applications = people_ops_rows.filter((r) => inPeriod(r.application_date));
+  const offersAccepted = people_ops_rows.filter((r) => inPeriod(r.offer_accepted_date));
+  const newHires = people_ops_rows.filter((r) => inPeriod(r.start_date));
+  const exits = people_ops_rows.filter((r) => inPeriod(r.exit_date));
+  // Active at END: started on/before end_date and not exited on/before end_date
+  const activeAtEnd = people_ops_rows.filter((r) => r.start_date && r.start_date <= end_date && (!r.exit_date || r.exit_date > end_date));
+  // Active at START (denominator for attrition rate)
+  const activeAtStart = people_ops_rows.filter((r) => r.start_date && r.start_date < start_date && (!r.exit_date || r.exit_date >= start_date));
+
+  if (applications.length === 0 && offersAccepted.length === 0 && newHires.length === 0 && exits.length === 0 && activeAtEnd.length === 0) {
+    periodWarnings.push("People Ops has no records in period " + start_date + " to " + end_date);
+  }
+  const hiresWithDates = newHires.filter((r) => r.application_date && r.start_date);
+  const time_to_hire_days = hiresWithDates.length > 0
+    ? round1(hiresWithDates.reduce((s, r) => s + daysBetween(r.application_date, r.start_date), 0) / hiresWithDates.length) : null;
+  const offersWithDates = offersAccepted.filter((r) => r.application_date && r.offer_accepted_date);
+  const offer_acceptance_time_days = offersWithDates.length > 0
+    ? round1(offersWithDates.reduce((s, r) => s + daysBetween(r.application_date, r.offer_accepted_date), 0) / offersWithDates.length) : null;
+  const attrition_rate_pct = activeAtStart.length > 0 ? round1((exits.length / activeAtStart.length) * 100) : null;
+
+  const headcount_by_department = {};
+  for (const r of activeAtEnd) {
+    const dept = r.department || "Unknown";
+    headcount_by_department[dept] = (headcount_by_department[dept] || 0) + 1;
+  }
+  const people_ops_metrics = {
+    applications: applications.length, offers_accepted: offersAccepted.length, new_hires: newHires.length,
+    exits: exits.length, active_headcount: activeAtEnd.length, time_to_hire_days, offer_acceptance_time_days,
+    attrition_rate_pct, headcount_by_department,
+  };
+
+  // ---------- Dataset-wide quality warnings, rebuilt from flagged rows ----------
+  // (n8n stores these as "Source ID: notes"; we recreate the same text from quality_notes)
+  const flaggedWarnings = [
+    ...sales_rows.filter((r) => r.has_quality_issue).map((r) => "Sales " + r.lead_id + ": " + r.quality_notes),
+    ...delivery_rows.filter((r) => r.has_quality_issue).map((r) => "Delivery " + r.project_id + ": " + r.quality_notes),
+    ...people_ops_rows.filter((r) => r.has_quality_issue).map((r) => "People Ops " + r.employee_id + ": " + r.quality_notes),
+  ];
+  const data_quality_warnings = Array.from(new Set([...periodWarnings, ...flaggedWarnings]));
+
+  return { start_date, end_date, sales_metrics, delivery_metrics, people_ops_metrics, data_quality_warnings };
+}
+
+/* ============================================================================
+ * VIEW MODEL — turn the current selection into one common shape to render
+ * ========================================================================== */
+function buildView() {
+  // Normalize a report_runs row (handles JSONB stored as objects or strings)
+  const fromRun = (run) => ({
+    label: run.period_label,
+    start: d10(run.start_date),
+    end: d10(run.end_date),
+    sales: asJson(run.sales_metrics, {}),
+    delivery: asJson(run.delivery_metrics, {}),
+    people: asJson(run.people_ops_metrics, {}),
+    summary: run.ai_executive_summary || "",
+    risks: asJson(run.ai_risks, []),
+    actions: asJson(run.ai_recommended_actions, []),
+    warnings: asJson(run.data_quality_warnings, []),
+    run_at: run.run_at,
+    source: "run",
+  });
+  const byLatest = (a, b) => new Date(b.run_at) - new Date(a.run_at);
+
+  if (state.period !== "custom") {
+    // Match the preset by its period_label; if several, use the latest run
+    const matches = state.runs.filter((r) => r.period_label === state.period).sort(byLatest);
+    return matches.length ? fromRun(matches[0]) : null;
+  }
+
+  // Custom range: reuse a stored report if n8n already ran these exact dates
+  const { start, end } = state.custom;
+  const exact = state.runs.filter((r) => d10(r.start_date) === start && d10(r.end_date) === end).sort(byLatest)[0];
+  if (exact) {
+    // Show the stored KPIs + Claude insights for those exact dates
+    return { ...fromRun(exact), label: 'Custom Range (matches "' + exact.period_label + '")', source: "custom-matched" };
+  }
+  // Otherwise calculate the KPIs live; there are no Claude insights for it
+  const k = calculateKPIs(start, end);
+  return {
+    label: "Custom Range", start, end,
+    sales: k.sales_metrics, delivery: k.delivery_metrics, people: k.people_ops_metrics,
+    summary: "", risks: [], actions: [], warnings: k.data_quality_warnings,
+    run_at: null, source: "custom-live",
+  };
+}
+
+/* ============================================================================
+ * RENDERING
+ * ========================================================================== */
+function kpiCard(label, value, opts = {}) {
+  const tone = opts.tone ? " " + opts.tone : " text-slate-900";
+  return '<div class="rounded-xl border border-slate-100 bg-slate-50 px-3 py-2.5">' +
+      '<p class="text-[11px] font-medium uppercase tracking-wide text-slate-500 leading-tight">' + esc(label) + '</p>' +
+      '<p class="mt-1 text-lg sm:text-xl font-bold' + tone + '">' + esc(value) + '</p>' +
+      (opts.sub ? '<p class="text-[11px] text-slate-400 mt-0.5">' + esc(opts.sub) + '</p>' : "") +
+    '</div>';
+}
+
+function renderPeriodTabs() {
+  document.querySelectorAll(".period-btn").forEach((b) => {
+    const active = b.dataset.period === state.period;
+    b.className = "period-btn rounded-lg px-3 sm:px-4 py-1.5 transition " +
+      (active ? "bg-white text-indigo-700 shadow-sm" : "text-slate-600 hover:text-slate-900");
+  });
+  $("customRange").classList.toggle("hidden", state.period !== "custom");
+}
+
+// Colour-coded High / Medium / Low badge (used for severity and priority)
+function levelBadge(level) {
+  const l = String(level || "").toLowerCase();
+  const map = { high: "bg-rose-100 text-rose-700", medium: "bg-amber-100 text-amber-700", low: "bg-emerald-100 text-emerald-700" };
+  return '<span class="text-[11px] font-semibold uppercase rounded-full px-2 py-0.5 ' + (map[l] || "bg-slate-100 text-slate-600") + '">' + esc(level || "n/a") + '</span>';
+}
+const deptPill = (d) => '<span class="text-[11px] rounded-full bg-slate-100 text-slate-600 px-2 py-0.5">' + esc(d || "General") + '</span>';
+
+// Draw (or redraw) a Chart.js chart on a canvas
+function drawChart(id, config) {
+  if (typeof Chart === "undefined") return; // chart library failed to load; KPIs still show
+  if (state.charts[id]) state.charts[id].destroy();
+  state.charts[id] = new Chart($(id), config);
+}
+const baseOpts = { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { boxWidth: 12, font: { size: 11 } } } } };
+
+function render() {
+  if (!state.loaded) return;
+  renderPeriodTabs();
+  const v = buildView();
+
+  if (!v) {
+    $("periodInfo").textContent = "";
+    showStatus('No report run found for "' + state.period + '". Run this period in n8n first.', "info");
+    $("execSummary").textContent = "No data for this period yet.";
+    return;
+  }
+  showStatus("");
+
+  // ---- Period info line ----
+  const runTxt = v.run_at ? " · Report generated: " + fmtWAT(v.run_at) : " · Calculated live in browser";
+  const srcTxt = v.source === "custom-live" ? "Live calculation" : "Stored report";
+  $("periodInfo").innerHTML = '<span class="font-medium text-slate-800">' + esc(v.label) + '</span>: ' +
+    esc(v.start) + " to " + esc(v.end) + " · " + srcTxt + esc(runTxt);
+
+  const s = v.sales || {}, d = v.delivery || {}, p = v.people || {};
+
+  // Average delay is meaningless when nothing was completed: show "—" instead of "0 days"
+  const avgDelay = d.completed_projects === 0 ? null : d.average_delay_days;
+
+  // Post-June notice: custom range starts after the dataset ends (30 Jun 2026),
+  // or has no Sales leads and no completed Delivery projects at all
+  const rangeNotice = $("dataRangeNotice");
+  const beyondData = v.start > "2026-06-30" || ((s.total_leads || 0) === 0 && (d.completed_projects || 0) === 0);
+  if (state.period === "custom" && beyondData) {
+    rangeNotice.classList.remove("hidden");
+    rangeNotice.textContent = "Note: the source dataset ends on 30 Jun 2026 (reporting is anchored to that date). " +
+      "Ranges outside the data show zeros or carried-forward counts of currently open projects and active headcount.";
+  } else {
+    rangeNotice.classList.add("hidden");
+  }
+
+  // ---- Executive summary ----
+  if (v.source === "custom-live") {
+    $("summaryBadge").textContent = "Live calculation";
+    $("execSummary").textContent = "KPIs for " + v.start + " to " + v.end +
+      " were calculated live from the cleaned Supabase records. Claude insights are only generated when n8n runs a period.";
+  } else {
+    $("summaryBadge").textContent = "Claude insight";
+    $("execSummary").textContent = v.summary || "No executive summary was saved for this report.";
+  }
+
+  // ---- Headline strip ----
+  $("headlineStrip").innerHTML = [
+    ["Revenue Won", fmtMoney(s.revenue_won), "text-emerald-600", "Win rate " + fmtPct(s.win_rate_pct)],
+    ["Blocked Projects", fmtInt(d.blocked_projects), d.blocked_projects > 0 ? "text-rose-600" : "text-slate-900", "of " + fmtInt(d.active_projects) + " active"],
+    ["On-time Completion", fmtPct(d.on_time_completion_rate_pct), d.on_time_completion_rate_pct === 0 ? "text-rose-600" : "text-slate-900", "Avg delay " + fmtDays(avgDelay)],
+    ["Active Headcount", fmtInt(p.active_headcount), "text-indigo-600", "Attrition " + fmtPct(p.attrition_rate_pct)],
+  ].map(([l, val, tone, sub]) => '<div class="rounded-2xl bg-white border border-slate-200 shadow-sm p-4">' +
+      '<p class="text-xs font-medium uppercase tracking-wide text-slate-500">' + l + '</p>' +
+      '<p class="mt-1 text-2xl font-bold ' + tone + '">' + esc(val) + '</p>' +
+      '<p class="text-xs text-slate-400 mt-0.5">' + esc(sub) + '</p></div>').join("");
+
+  // ---- Sales KPIs (8 cards + revenue by source shown in the chart = 9) ----
+  const bySource = s.revenue_by_lead_source || {};
+  $("salesKpis").innerHTML = [
+    kpiCard("Total Leads", fmtInt(s.total_leads)),
+    kpiCard("Closed Won", fmtInt(s.closed_won_deals), { tone: "text-emerald-600" }),
+    kpiCard("Closed Lost", fmtInt(s.closed_lost_deals), { tone: "text-rose-600" }),
+    kpiCard("Win Rate", fmtPct(s.win_rate_pct)),
+    kpiCard("Revenue Won", fmtMoney(s.revenue_won), { tone: "text-emerald-600" }),
+    kpiCard("Pipeline Value", fmtMoney(s.pipeline_value)),
+    kpiCard("Marketing Spend", fmtMoney(s.marketing_spend), { sub: "deduplicated per month" }),
+    kpiCard("Cost per Lead", fmtMoney2(s.cost_per_lead)),
+  ].join("");
+  const srcLabels = Object.keys(bySource).sort((a, b) => bySource[b] - bySource[a]);
+  drawChart("salesChart", {
+    type: "bar",
+    data: { labels: srcLabels, datasets: [{ label: "Revenue won", data: srcLabels.map((k) => bySource[k]), backgroundColor: "#10b981", borderRadius: 6 }] },
+    options: { ...baseOpts, indexAxis: "y", plugins: { legend: { display: false }, tooltip: { callbacks: { label: (c) => fmtMoney(c.parsed.x) } } },
+      scales: { x: { ticks: { callback: (val) => fmtMoney(val) }, grid: { color: "#e2e8f0" } }, y: { grid: { display: false } } } },
+  });
+
+  // ---- Delivery KPIs (7 cards + load by team in the chart = 8) ----
+  $("deliveryKpis").innerHTML = [
+    kpiCard("Active Projects", fmtInt(d.active_projects)),
+    kpiCard("Completed", fmtInt(d.completed_projects)),
+    kpiCard("Blocked", fmtInt(d.blocked_projects), { tone: d.blocked_projects > 0 ? "text-rose-600" : "" }),
+    kpiCard("On-time Rate", fmtPct(d.on_time_completion_rate_pct), { tone: d.on_time_completion_rate_pct === 0 ? "text-rose-600" : "" }),
+    kpiCard("Average Delay", fmtDays(avgDelay), { sub: avgDelay === null && d.completed_projects === 0 ? "no completed projects" : "" }),
+    kpiCard("Budget Variance", fmtMoney(d.budget_variance), { sub: "actual − budget (completed)", tone: d.budget_variance > 0 ? "text-amber-600" : "text-emerald-600" }),
+    kpiCard("Over Budget", fmtInt(d.over_budget_projects), { tone: d.over_budget_projects > 0 ? "text-amber-600" : "" }),
+  ].join("");
+  const load = d.delivery_load_by_team || {};
+  const teams = Object.keys(load);
+  drawChart("deliveryChart", {
+    type: "bar",
+    data: { labels: teams, datasets: [
+      { label: "Active", data: teams.map((t) => (load[t] && load[t].active) || 0), backgroundColor: "#f59e0b", borderRadius: 4 },
+      { label: "Completed", data: teams.map((t) => (load[t] && load[t].completed) || 0), backgroundColor: "#6366f1", borderRadius: 4 },
+    ] },
+    options: { ...baseOpts, scales: { x: { stacked: true, grid: { display: false } }, y: { stacked: true, ticks: { precision: 0 }, grid: { color: "#e2e8f0" } } } },
+  });
+
+  // ---- People Ops KPIs (8 cards + headcount by department in the chart = 9) ----
+  $("peopleKpis").innerHTML = [
+    kpiCard("Applications", fmtInt(p.applications)),
+    kpiCard("Offers Accepted", fmtInt(p.offers_accepted)),
+    kpiCard("New Hires", fmtInt(p.new_hires), { tone: "text-emerald-600" }),
+    kpiCard("Exits", fmtInt(p.exits), { tone: p.exits > 0 ? "text-rose-600" : "" }),
+    kpiCard("Active Headcount", fmtInt(p.active_headcount), { tone: "text-indigo-600" }),
+    kpiCard("Time to Hire", fmtDays(p.time_to_hire_days)),
+    kpiCard("Offer Acceptance Time", fmtDays(p.offer_acceptance_time_days)),
+    kpiCard("Attrition Rate", fmtPct(p.attrition_rate_pct), { sub: "Exits ÷ starting active headcount × 100" }),
+  ].join("");
+  const hc = p.headcount_by_department || {};
+  const depts = Object.keys(hc);
+  drawChart("peopleChart", {
+    type: "bar",
+    data: { labels: depts, datasets: [{ label: "Active headcount", data: depts.map((k) => hc[k]), backgroundColor: "#6366f1", borderRadius: 6 }] },
+    options: { ...baseOpts, plugins: { legend: { display: false } },
+      scales: { x: { grid: { display: false }, ticks: { font: { size: 10 } } }, y: { ticks: { precision: 0 }, grid: { color: "#e2e8f0" } } } },
+  });
+
+  // ---- AI insights ----
+  const notice = $("aiNotice");
+  if (v.source === "custom-live") {
+    notice.classList.remove("hidden");
+    notice.textContent = "This custom range was calculated live and wasn't pre-run through n8n. Run this custom range in n8n to generate Claude insights for it.";
+  } else {
+    notice.classList.add("hidden");
+  }
+  const risks = Array.isArray(v.risks) ? v.risks : [];
+  const actions = Array.isArray(v.actions) ? v.actions : [];
+  const emptyMsg = v.source === "custom-live" ? "No Claude insights for this ad-hoc range." : "None reported.";
+  $("risksList").innerHTML = risks.length ? risks.map((r) =>
+    '<li class="rounded-xl border border-slate-100 bg-slate-50 p-3">' +
+      '<div class="flex flex-wrap items-center gap-2 mb-1">' + levelBadge(r.severity) + deptPill(r.department) + '</div>' +
+      '<p class="font-semibold text-slate-900 text-sm">' + esc(r.title) + '</p>' +
+      '<p class="text-sm text-slate-600 mt-0.5">' + esc(r.detail) + '</p>' +
+    '</li>').join("") : '<li class="text-sm text-slate-400">' + emptyMsg + '</li>';
+  $("aiSummary").textContent = v.source === "custom-live" ? "No Claude insights for this custom range" : risks.length + " risks · " + actions.length + " actions";
+
+  $("actionsList").innerHTML = actions.length ? actions.map((a) =>
+    '<li class="rounded-xl border border-slate-100 bg-slate-50 p-3">' +
+      '<div class="flex flex-wrap items-center gap-2 mb-1">' + levelBadge(a.priority) + deptPill(a.department) + '</div>' +
+      '<p class="font-semibold text-slate-900 text-sm">' + esc(a.action) + '</p>' +
+      (a.rationale ? '<p class="text-sm text-slate-600 mt-0.5"><span class="font-medium text-slate-500">Why:</span> ' + esc(a.rationale) + '</p>' : "") +
+    '</li>').join("") : '<li class="text-sm text-slate-400">' + emptyMsg + '</li>';
+
+  // ---- One-line summaries shown in each section header when it is collapsed ----
+  $("salesSummary").textContent = "Revenue " + fmtMoney(s.revenue_won) + " · Win rate " + fmtPct(s.win_rate_pct) + " · " + fmtInt(s.total_leads) + " leads";
+  $("deliverySummary").textContent = fmtInt(d.blocked_projects) + " blocked · On-time " + fmtPct(d.on_time_completion_rate_pct) + " · " + fmtInt(d.completed_projects) + " completed";
+  $("peopleSummary").textContent = fmtInt(p.active_headcount) + " headcount · " + fmtInt(p.new_hires) + " hires · Attrition " + fmtPct(p.attrition_rate_pct);
+
+  // ---- Data quality warnings ----
+  const warnings = Array.isArray(v.warnings) ? v.warnings : [];
+  $("warningCount").textContent = warnings.length + " warning" + (warnings.length === 1 ? "" : "s");
+  $("warningSource").textContent = v.source === "custom-live"
+    ? "Source: live checks in the browser, using the same data-quality rules as the n8n workflow."
+    : "Source: Claude's stored report for this period (summarised from the n8n data-quality checks). Exact flagged records are listed below.";
+  $("warningsList").innerHTML = warnings.length ? warnings.map((w) =>
+    '<li class="flex gap-2 rounded-lg bg-amber-50/60 border border-amber-100 px-3 py-2 text-slate-700">' +
+      '<span class="mt-1.5 h-1.5 w-1.5 rounded-full bg-amber-500 shrink-0"></span><span>' + esc(w) + '</span></li>').join("")
+    : '<li class="text-slate-400">No data quality warnings for this period.</li>';
+  $("dqSummary").textContent = warnings.length + " warning" + (warnings.length === 1 ? "" : "s");
+}
+
+// Flagged source records across all 3 tables (has_quality_issue = true)
+function renderFlaggedRecords() {
+  const isTrue = (x) => x === true || x === "true" || x === "t";
+  const rows = [
+    ...state.sales.filter((r) => isTrue(r.has_quality_issue)).map((r) => ["Sales", r.lead_id, r.quality_notes]),
+    ...state.delivery.filter((r) => isTrue(r.has_quality_issue)).map((r) => ["Project Delivery", r.project_id, r.quality_notes]),
+    ...state.people.filter((r) => isTrue(r.has_quality_issue)).map((r) => ["People Ops", r.employee_id, r.quality_notes]),
+  ];
+  $("flaggedCount").textContent = rows.length + " record" + (rows.length === 1 ? "" : "s");
+  $("flaggedBody").innerHTML = rows.length ? rows.map(([src, id, notes]) =>
+    '<tr class="hover:bg-slate-50">' +
+      '<td class="px-4 py-2 whitespace-nowrap text-slate-600">' + esc(src) + '</td>' +
+      '<td class="px-4 py-2 whitespace-nowrap font-mono text-xs text-slate-800">' + esc(id) + '</td>' +
+      '<td class="px-4 py-2 text-slate-700">' + esc(notes || "—") + '</td>' +
+    '</tr>').join("") : '<tr><td colspan="3" class="px-4 py-3 text-slate-400">No flagged records.</td></tr>';
+}
+
+/* ============================================================================
+ * COLLAPSIBLE SECTIONS — all open by default; header click toggles one section
+ * ========================================================================== */
+const SECTIONS = ["salesSection", "deliverySection", "peopleSection", "aiSection", "dqSection"];
+
+function setSectionOpen(id, open) {
+  const sec = $(id);
+  sec.dataset.open = open ? "true" : "false";
+  const btn = sec.querySelector(".section-toggle");
+  btn.setAttribute("aria-expanded", open ? "true" : "false");
+  sec.querySelector(".section-body").classList.toggle("hidden", !open);
+  const sum = sec.querySelector("[id$='Summary']");
+  if (sum) sum.classList.toggle("hidden", open);
+  // Charts drawn while hidden have zero size; resize them when the section opens
+  if (open) Object.values(state.charts).forEach((c) => { if (sec.contains(c.canvas)) c.resize(); });
+  updateToggleAllLabel();
+}
+
+function updateToggleAllLabel() {
+  const allClosed = SECTIONS.every((id) => $(id).dataset.open === "false");
+  $("toggleAllBtn").textContent = allClosed ? "Expand all" : "Collapse all";
+}
+
+document.querySelectorAll(".section-toggle").forEach((btn) =>
+  btn.addEventListener("click", () => {
+    const sec = btn.closest(".collapsible");
+    setSectionOpen(sec.id, sec.dataset.open === "false");
+  }));
+
+$("toggleAllBtn").addEventListener("click", () => {
+  const allClosed = SECTIONS.every((id) => $(id).dataset.open === "false");
+  SECTIONS.forEach((id) => setSectionOpen(id, allClosed)); // if all closed -> expand all, else collapse all
+});
+
+/* ============================================================================
+ * EVENTS + STARTUP
+ * ========================================================================== */
+document.querySelectorAll(".period-btn").forEach((b) =>
+  b.addEventListener("click", () => { state.period = b.dataset.period; renderPeriodTabs(); render(); }));
+
+$("applyRangeBtn").addEventListener("click", () => {
+  const start = $("customStart").value, end = $("customEnd").value;
+  if (!start || !end) { showStatus("Please choose both a start and an end date.", "info"); return; }
+  if (start > end) { showStatus("Start date must be on or before the end date.", "info"); return; }
+  showStatus("");
+  state.custom = { start, end };
+  state.period = "custom";
+  render();
+});
+
+$("refreshBtn").addEventListener("click", loadAll);
+
+// Start: decide whether we already have a key, then load
+state.key = getActiveKey();
+if (state.key && validateKey(state.key)) state.key = ""; // ignore a bad configured/saved key
+updateConnectionUI();
+renderPeriodTabs();
+if (state.key) loadAll();
+else showStatus("Not connected yet. Paste your sb_publishable_ key above to load the dashboard.", "info");
+</script>
+</body>
+</html>
