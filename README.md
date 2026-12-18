@@ -18,5 +18,4 @@ A single-file, read-only dashboard for the Week 2 AI Operations Reporting System
 Open `index.html` in any browser. No build step is needed (Tailwind CSS and Chart.js load from CDN).
 
 ## Handover and setup
-- [HANDOVER.md](./HANDOVER.md): step-by-step guide to rebuild the system (Supabase, n8n credentials and workflow, dashboard deployment, verification checklist).
 - [supabase-setup.sql](./supabase-setup.sql): creates the 4 tables, the read-only grants and the Row Level Security policies, with plain-English comments.
